@@ -4,6 +4,7 @@
  */
 
 #include <linux/of_reserved_mem.h>
+#include <net/ip6_checksum.h>
 #include <net/ip.h>
 
 #include "cmd.h"
@@ -50,6 +51,38 @@ static inline dma_addr_t sc23xx_addr_to_dma(struct sc23xx_addr *addr)
 	       get_unaligned_le32(&addr->l));
 }
 
+static int sc23xx_rx_ipv6_csum(struct sk_buff *skb, __wsum csum)
+{
+	struct ethhdr *eth = (void *)skb->data;
+	struct ipv6hdr *ip6h;
+	struct ipv6_opt_hdr *ext;
+	unsigned int offset = ETH_HLEN;
+	u8 nexthdr;
+
+	if (eth->h_proto != htons(ETH_P_IPV6))
+		return 0;
+
+	if (skb->len < offset + sizeof(*ip6h))
+		return -EINVAL;
+	ip6h = (void *)skb->data + offset;
+	nexthdr = ip6h->nexthdr;
+	offset += sizeof(*ip6h);
+
+	while (nexthdr == NEXTHDR_HOP || nexthdr == NEXTHDR_ROUTING ||
+	       nexthdr == NEXTHDR_DEST) {
+		if (skb->len < offset + sizeof(*ext))
+			return -EINVAL;
+		ext = (void *)skb->data + offset;
+		offset += ipv6_optlen(ext);
+		nexthdr = ext->nexthdr;
+		if (offset > skb->len)
+			return -EINVAL;
+	}
+
+	return csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr,
+			       skb->len - offset, nexthdr, csum) ? -EINVAL : 1;
+}
+
 void sc23xx_rx_now(struct sc23xx_dev *sdev, struct sk_buff *skb)
 {
 	struct sc23xx_rx_data_hdr *hdr = (void *)skb->data;
@@ -57,23 +90,52 @@ void sc23xx_rx_now(struct sc23xx_dev *sdev, struct sk_buff *skb)
 	struct net_device *ndev;
 	int srcu_idx;
 	u16 len;
+	__sum16 hw_csum = 0;
+	bool has_csum;
 
 	srcu_idx = srcu_read_lock(&sdev->vif_srcu);
 
 	vif = sc23xx_get_vif(sdev, hdr->common.ctx_id);
-	if (!vif)
+	if (!vif) {
+		dev_kfree_skb_any(skb);
 		goto out_unlock;
+	}
 	ndev = vif->wdev.netdev;
-
-	len = le16_to_cpu(hdr->pkt_len);
-	if (hdr->offset < sizeof(*hdr) || skb->len < (hdr->offset + len)) {
-		netdev_err(ndev, "data packet offset/length invalid\n");
+	if (!ndev) {
 		dev_kfree_skb_any(skb);
 		goto out_unlock;
 	}
 
+	len = le16_to_cpu(hdr->pkt_len);
+	if (len < ETH_HLEN || hdr->offset < sizeof(*hdr) ||
+	    skb->len < hdr->offset + len) {
+		netdev_err(ndev, "data packet offset/length invalid\n");
+		dev_kfree_skb_any(skb);
+		goto out_unlock;
+	}
+	has_csum = skb->len == hdr->offset + len + sizeof(hw_csum);
+	if (has_csum)
+		hw_csum = (__force __sum16)get_unaligned_le16(skb->data +
+							 hdr->offset + len);
+
 	skb_pull(skb, hdr->offset);
 	skb_trim(skb, len);
+	if (has_csum && hw_csum) {
+		int ret = sc23xx_rx_ipv6_csum(skb, (__force __wsum)hw_csum);
+
+		if (ret > 0) {
+			skb->ip_summed = CHECKSUM_UNNECESSARY;
+		} else if (!ret) {
+			skb->ip_summed = CHECKSUM_COMPLETE;
+			skb->csum = (__force __wsum)hw_csum;
+		} else {
+			netdev_err(ndev, "invalid hardware RX checksum\n");
+			dev_kfree_skb_any(skb);
+			goto out_unlock;
+		}
+	} else {
+		skb->ip_summed = CHECKSUM_NONE;
+	}
 
 	skb->dev = ndev;
 	skb->protocol = eth_type_trans(skb, ndev);
@@ -152,23 +214,75 @@ static void sc23xx_rx_addr_list(struct sc23xx_dev *sdev, struct sk_buff *skb)
 	spin_unlock(&sdev->rx_buf_lock);
 }
 
-/* Called with tx_buf_lock held */
-static void sc23xx_allow_tx(struct sc23xx_dev *sdev, bool allow)
+static void sc23xx_netif_tx_queues(struct sc23xx_dev *sdev, bool wake)
 {
 	struct sc23xx_vif *vif;
-	int i;
+	int i, idx;
 
-	sdev->tx_blocked = !allow;
-
+	idx = srcu_read_lock(&sdev->vif_srcu);
 	for (i = 0; i < SC23XX_VIF_NUM; i++) {
 		vif = srcu_dereference(sdev->vif[i], &sdev->vif_srcu);
 		if (vif && test_bit(SC23XX_FLAG_OPENED, &vif->flags)) {
-			if (allow)
+			if (wake)
 				netif_wake_queue(vif->wdev.netdev);
 			else
 				netif_stop_queue(vif->wdev.netdev);
 		}
 	}
+	srcu_read_unlock(&sdev->vif_srcu, idx);
+}
+
+/* Wake (or stop) queues while serializing against all backpressure sources. */
+void sc23xx_netif_tx(struct sc23xx_dev *sdev, bool wake)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&sdev->tx_buf_lock, flags);
+	if (wake && (sdev->tx_blocked || sdev->tx_credit_blocked ||
+		     sdev->tx_queue_blocked))
+		goto out;
+
+	sc23xx_netif_tx_queues(sdev, wake);
+out:
+	spin_unlock_irqrestore(&sdev->tx_buf_lock, flags);
+}
+EXPORT_SYMBOL_GPL(sc23xx_netif_tx);
+
+static void sc23xx_set_tx_backpressure(struct sc23xx_dev *sdev, bool *state,
+				       bool blocked)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&sdev->tx_buf_lock, flags);
+	*state = blocked;
+	if (blocked)
+		sc23xx_netif_tx_queues(sdev, false);
+	else if (!sdev->tx_blocked && !sdev->tx_credit_blocked &&
+		 !sdev->tx_queue_blocked)
+		sc23xx_netif_tx_queues(sdev, true);
+	spin_unlock_irqrestore(&sdev->tx_buf_lock, flags);
+}
+
+void sc23xx_set_tx_credit_blocked(struct sc23xx_dev *sdev, bool blocked)
+{
+	sc23xx_set_tx_backpressure(sdev, &sdev->tx_credit_blocked, blocked);
+}
+EXPORT_SYMBOL_GPL(sc23xx_set_tx_credit_blocked);
+
+void sc23xx_set_tx_queue_blocked(struct sc23xx_dev *sdev, bool blocked)
+{
+	sc23xx_set_tx_backpressure(sdev, &sdev->tx_queue_blocked, blocked);
+}
+EXPORT_SYMBOL_GPL(sc23xx_set_tx_queue_blocked);
+
+/* Called with tx_buf_lock held */
+static void sc23xx_allow_tx(struct sc23xx_dev *sdev, bool allow)
+{
+	sdev->tx_blocked = !allow;
+	if (!allow)
+		sc23xx_netif_tx_queues(sdev, false);
+	else if (!sdev->tx_credit_blocked && !sdev->tx_queue_blocked)
+		sc23xx_netif_tx_queues(sdev, true);
 }
 
 /* May be called from interrupt context */
@@ -229,6 +343,57 @@ static void sc23xx_tx_complete(struct sc23xx_dev *sdev, struct sk_buff *skb)
 	spin_unlock_irqrestore(&sdev->tx_buf_lock, flags);
 }
 
+/* SDIO can pack several short MSDUs, with an RX MH descriptor between them. */
+static void sc23xx_rx_compound(struct sc23xx_dev *sdev, struct sk_buff *skb)
+{
+	const struct sc23xx_rx_data_hdr *hdr = (void *)skb->data;
+	unsigned int count = hdr->short_pkt_num;
+	struct sk_buff_head frames;
+	struct sk_buff *frame;
+	unsigned int offset = 0;
+
+	__skb_queue_head_init(&frames);
+	while (count--) {
+		unsigned int len;
+
+		if (skb->len - offset < sizeof(*hdr))
+			goto invalid;
+		hdr = (void *)skb->data + offset;
+		len = hdr->offset + le16_to_cpu(hdr->pkt_len);
+		if (hdr->offset < sizeof(*hdr) ||
+		    le16_to_cpu(hdr->pkt_len) < ETH_HLEN ||
+		    len > skb->len - offset)
+			goto invalid;
+
+		frame = skb_clone(skb, GFP_ATOMIC);
+		if (!frame)
+			goto drop;
+		skb_pull(frame, offset);
+		skb_trim(frame, len);
+		__skb_queue_tail(&frames, frame);
+
+		if (count) {
+			unsigned int stride = ALIGN(len + SC23XX_RX_DMA_HEADER_SIZE, 8);
+
+			if (stride > skb->len - offset)
+				goto invalid;
+			offset += stride;
+		}
+	}
+
+	/* Compound frames have no per-MSDU SDIO checksum trailer. */
+	while ((frame = __skb_dequeue(&frames)))
+		sc23xx_rx_reorder(sdev, frame);
+	dev_kfree_skb_any(skb);
+	return;
+
+invalid:
+	wiphy_err_ratelimited(sdev->wiphy, "invalid compound RX frame\n");
+drop:
+	__skb_queue_purge(&frames);
+	dev_kfree_skb_any(skb);
+}
+
 /* May be called from interrupt context */
 void sc23xx_rx_msg(struct sc23xx_dev *sdev, enum sc23xx_msg_type type,
 		   struct sk_buff *skb)
@@ -276,19 +441,53 @@ void sc23xx_rx_msg(struct sc23xx_dev *sdev, enum sc23xx_msg_type type,
 			   hdr->type);
 		dev_kfree_skb_any(skb);
 	} else {
-		sc23xx_rx_reorder(sdev, skb);
+		/*
+		 * Special-data frames carry a TX credit grant (flow[0..3]) in
+		 * the firmware's rx descriptor rsvd5 word at offset 24. This is
+		 * NOT sizeof(sc23xx_rx_data_hdr) (22): the CP descriptor is two
+		 * bytes longer than the header mainline parses (it drops the
+		 * upper half of WORD12). This is the main credit replenishment
+		 * path once the initial grant is spent.
+		 */
+		if (hdr->type == SC23XX_HDR_TYPE_SPECIAL_DATA &&
+		    sdev->bus_ops->tx_kick &&
+		    sdev->credit_capa == SC23XX_TX_WITH_CREDIT &&
+		    skb->len >= SC23XX_RX_CREDIT_OFFSET + SC23XX_TX_COLORS) {
+			const u8 *f = skb->data + SC23XX_RX_CREDIT_OFFSET;
+
+			sc23xx_tx_credit_add(sdev, f);
+			wiphy_dbg(sdev->wiphy,
+				  "special data credit grant [%*ph]\n",
+				  SC23XX_TX_COLORS, f);
+		}
+
+		if (sdev->bus_ops->tx_kick &&
+		    hdr->type == SC23XX_HDR_TYPE_SPECIAL_DATA &&
+		    skb->len >= sizeof(struct sc23xx_rx_data_hdr) &&
+		    ((struct sc23xx_rx_data_hdr *)hdr)->short_pkt_num > 1)
+			sc23xx_rx_compound(sdev, skb);
+		else
+			sc23xx_rx_reorder(sdev, skb);
 	}
 }
 EXPORT_SYMBOL_GPL(sc23xx_rx_msg);
 
-/* Called from ndo_start_xmit (softirqs disabled) */
-void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
+/* Called from ndo_start_xmit (softirqs disabled). Returns 0 if the frame is
+ * ready to transmit, or a negative errno if the caller should drop it. */
+int sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
 {
 	struct ethhdr *ethhdr = (void *)skb->data;
 	struct sc23xx_tx_data_hdr *hdr;
 	unsigned long flags;
 	u16 tx_len = skb->len;
 	u8 i, tx_flags = 0;
+	u8 tx_tid = 0;
+
+	if (vif->sdev->bus_ops->tx_kick) {
+		if (!skb->priority || skb->priority > 7)
+			skb->priority = cfg80211_classify8021d(skb, NULL);
+		tx_tid = skb->priority;
+	}
 
 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
 		u8 protocol = 0;
@@ -313,6 +512,7 @@ void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
 	put_unaligned_le16(tx_len, &hdr->pkt_len);
 	hdr->offset = sizeof(*hdr);
 	hdr->tx_flags = tx_flags;
+	hdr->msdu_tid = tx_tid;
 	put_unaligned_le16(skb->transport_header - skb->mac_header,
 			   &hdr->tcp_udp_header_offset);
 
@@ -334,13 +534,26 @@ void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
 	}
 	spin_unlock_irqrestore(&vif->sdev->sta_lock, flags);
 
-	if (!hdr->sta_lut_index) {
-		if (vif->mode == SC23XX_MODE_AP)
-			hdr->sta_lut_index = SC23XX_STA_IDX_AP_MULTICAST;
-		else
-			netdev_err(vif->wdev.netdev,
-			           "no STA index found - connection lost?\n");
+	if (!hdr->sta_lut_index && vif->mode == SC23XX_MODE_AP)
+		hdr->sta_lut_index = SC23XX_STA_IDX_AP_MULTICAST;
+	if (vif->sdev->bus_ops->tx_kick && vif->mode == SC23XX_MODE_AP &&
+	    hdr->sta_lut_index < SC23XX_STA_IDX_MIN)
+		hdr->msdu_tid = 1; /* group traffic uses the BSP's background TID */
+
+	/*
+	 * The firmware asserts (module_id=7 vdev op on sta_idx=0 -> reset) if we
+	 * transmit a unicast frame with an unresolved LUT index. Group/multicast
+	 * frames legitimately use the reserved indices (< SC23XX_STA_IDX_MIN), so
+	 * only drop unresolved unicast frames rather than stamping a bogus 0.
+	 */
+	if (hdr->sta_lut_index < SC23XX_STA_IDX_MIN &&
+	    !is_multicast_ether_addr(ethhdr->h_dest)) {
+		net_dbg_ratelimited("%s: no STA LUT index for %pM, dropping\n",
+				    netdev_name(vif->wdev.netdev), ethhdr->h_dest);
+		return -ENXIO;
 	}
+
+	return 0;
 }
 
 /* Called from ndo_start_xmit (softirqs disabled) */

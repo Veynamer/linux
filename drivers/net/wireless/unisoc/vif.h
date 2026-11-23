@@ -6,6 +6,8 @@
 #ifndef __SC23XX_VIF_H
 #define __SC23XX_VIF_H
 
+#include <linux/completion.h>
+
 #include "sc23xx.h"
 
 enum sc23xx_vif_mode {
@@ -44,6 +46,7 @@ struct sc23xx_vif {
 
 	struct cfg80211_scan_request *scan_req;
 	struct mutex scan_lock;
+	struct completion scan_done;
 
 	struct work_struct mc_work;
 
@@ -55,6 +58,7 @@ struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,
 				  enum nl80211_iftype iftype);
 int sc23xx_vif_reopen(struct sc23xx_vif *vif, enum nl80211_iftype iftype);
 void sc23xx_notify_scan_done(struct sc23xx_vif *vif, bool aborted);
+int sc23xx_vif_wait_scan(struct sc23xx_vif *vif);
 struct sc23xx_vif *sc23xx_get_vif(struct sc23xx_dev *sdev, int idx);
 
 #endif
