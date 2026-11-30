@@ -55,7 +55,7 @@
 #define GC08A3_NATIVE_WIDTH 3264
 #define GC08A3_NATIVE_HEIGHT 2448
 
-#define GC08A3_DEFAULT_CLK_FREQ (24 * HZ_PER_MHZ)
+#define GC08A3_XCLK_FREQ (24 * HZ_PER_MHZ)
 #define GC08A3_MBUS_CODE MEDIA_BUS_FMT_SRGGB10_1X10
 #define GC08A3_DATA_LANES 4
 
@@ -85,6 +85,7 @@ struct gc08a3 {
 	struct media_pad pad;
 
 	struct clk *xclk;
+	struct clk *xclk_gate;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(gc08a3_supply_name)];
 	struct gpio_desc *reset_gpio;
 
@@ -604,8 +605,18 @@ static int gc08a3_power_on(struct device *dev)
 		return ret;
 	}
 
-	fsleep(GC08A3_SLEEP_US);
+	if (gc08a3->xclk_gate) {
+		ret = clk_prepare_enable(gc08a3->xclk_gate);
+		if (ret < 0) {
+			clk_disable_unprepare(gc08a3->xclk);
+			regulator_bulk_disable(ARRAY_SIZE(gc08a3_supply_name),
+					       gc08a3->supplies);
+			dev_err(gc08a3->dev, "clock gate enable failed\n");
+			return ret;
+		}
+	}
 
+	fsleep(GC08A3_SLEEP_US);
 	gpiod_set_value_cansleep(gc08a3->reset_gpio, 0);
 	fsleep(GC08A3_SLEEP_US);
 
@@ -617,8 +628,10 @@ static int gc08a3_power_off(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct gc08a3 *gc08a3 = to_gc08a3(sd);
 
-	clk_disable_unprepare(gc08a3->xclk);
 	gpiod_set_value_cansleep(gc08a3->reset_gpio, 1);
+	if (gc08a3->xclk_gate)
+		clk_disable_unprepare(gc08a3->xclk_gate);
+	clk_disable_unprepare(gc08a3->xclk);
 	regulator_bulk_disable(ARRAY_SIZE(gc08a3_supply_name),
 			       gc08a3->supplies);
 
@@ -1198,18 +1211,26 @@ static int gc08a3_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(gc08a3->regmap),
 				     "failed to init CCI\n");
 
-	gc08a3->xclk = devm_v4l2_sensor_clk_get_legacy(dev, NULL, true,
-						       GC08A3_DEFAULT_CLK_FREQ);
+	gc08a3->xclk = devm_v4l2_sensor_clk_get(dev, "xvclk");
 	if (IS_ERR(gc08a3->xclk))
 		return dev_err_probe(dev, PTR_ERR(gc08a3->xclk),
 				     "failed to get xclk\n");
+	if (clk_get_rate(gc08a3->xclk) != GC08A3_XCLK_FREQ)
+		return dev_err_probe(dev, -EINVAL,
+				     "unsupported xclk frequency\n");
+
+	gc08a3->xclk_gate = devm_clk_get_optional(dev, "gate");
+	if (IS_ERR(gc08a3->xclk_gate))
+		return dev_err_probe(dev, PTR_ERR(gc08a3->xclk_gate),
+				     "failed to get xclk gate\n");
 
 	ret = gc08a3_get_regulators(dev, gc08a3);
 	if (ret < 0)
 		return dev_err_probe(dev, ret,
 				     "failed to get regulators\n");
 
-	gc08a3->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	/* Logical HIGH asserts the active-low reset until supplies and xclk settle. */
+	gc08a3->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(gc08a3->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(gc08a3->reset_gpio),
 				     "failed to get gpio\n");
