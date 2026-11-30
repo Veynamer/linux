@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/dongwoon,dw9714p.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Dongwoon Anatech DW9714P voice coil lens actuator
+
+maintainers:
+  - Linux Media maintainers <linux-media@vger.kernel.org>
+
+description:
+  The DW9714P is a 10-bit voice coil motor driver for camera autofocus lenses.
+  This compatible describes the register-addressed advanced interface and is
+  separate from the legacy command-word DW9714 interface.
+
+properties:
+  compatible:
+    const: dongwoon,dw9714p
+
+  reg:
+    maxItems: 1
+
+  vdd-supply:
+    description: Supply for the actuator driver.
+
+  dongwoon,sac-mode:
+    description: SAC mode field used by the lens module.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 15
+
+  dongwoon,vcm-prescale:
+    description: SAC period prescaler used by the lens module.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 3
+
+  dongwoon,sac-time:
+    description: SAC actuator time value used by the lens module.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 127
+
+required:
+  - compatible
+  - reg
+  - vdd-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/regulator/sprd,sc2730-regulator.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        camera-lens@c {
+            compatible = "dongwoon,dw9714p";
+            reg = <0x0c>;
+            vdd-supply = <&vddcammot>;
+            dongwoon,sac-mode = <4>;
+            dongwoon,vcm-prescale = <1>;
+            dongwoon,sac-time = <0x2f>;
+        };
+    };
