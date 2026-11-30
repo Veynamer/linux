@@ -16,11 +16,17 @@ description:
 
 properties:
   compatible:
-    const: sprd,ums9230-camsys
+    enum:
+      - sprd,ums9230-camsys
+      - sprd,ums512-camsys
 
   clocks:
     minItems: 9
-    maxItems: 9
+    maxItems: 11
+
+  assigned-clocks: true
+
+  assigned-clock-parents: true
 
   clock-names:
     items:
@@ -33,6 +39,8 @@ properties:
       - const: mipi_csi2
       - const: mipi_gate
       - const: dcam
+      - const: mipi_gate1
+      - const: mipi_gate2
 
   interrupts:
     minItems: 3

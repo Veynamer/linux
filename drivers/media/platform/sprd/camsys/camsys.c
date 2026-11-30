@@ -24,6 +24,9 @@ static int sprd_camsys_link_entities(struct sprd_camsys *cs)
 
 	for (i = 0; i < SPRD_CSI_NUM; i++) {
 		for (j = 0; j < SPRD_DCAM_NUM; j++) {
+			if (cs->hw->csi_to_dcam_fixed && i != j)
+				continue;
+
 			ret = media_create_pad_link(
 				&cs->csi[i].subdev.entity,
 				SPRD_CSI_PAD_SRC,
@@ -344,6 +347,7 @@ static void sprd_camsys_remove(struct platform_device *pdev)
 
 static const struct of_device_id sprd_camsys_of_match[] = {
 	{ .compatible = "sprd,ums9230-camsys", .data = &ums9230_camsys_info },
+	{ .compatible = "sprd,ums512-camsys", .data = &ums512_camsys_info },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, sprd_camsys_of_match);

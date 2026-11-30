@@ -165,6 +165,7 @@ struct sprd_csi {
 
 	struct clk *clk;
 	struct clk *mipi_clk;
+	struct clk *mipi_gate;
 	void __iomem *regs;
 	unsigned int phy_id;
 	unsigned int dcam_id;
@@ -248,6 +249,7 @@ struct sprd_camsys {
 struct sprd_camsys_hardware {
 	const struct sprd_csi_hw_ops *csi_ops;
 	const struct sprd_dcam_hw_ops *dcam_ops;
+	bool csi_to_dcam_fixed;
 	unsigned int max_width;
 	unsigned int max_height;
 	const struct sprd_camsys_fmt_config *formats;
@@ -255,7 +257,9 @@ struct sprd_camsys_hardware {
 };
 
 extern const struct sprd_dcam_hw_ops ums9230_dcam_ops;
+extern const struct sprd_dcam_hw_ops ums512_dcam_ops;
 extern const struct sprd_camsys_hardware ums9230_camsys_info;
+extern const struct sprd_camsys_hardware ums512_camsys_info;
 
 static inline int sprd_csi_port_get_lane_count(unsigned int port)
 {
