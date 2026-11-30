@@ -929,6 +929,14 @@ config VIDEO_DW9714
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
 
+config VIDEO_DW9714P
+	tristate "DW9714P lens voice coil support"
+	select V4L2_CCI_I2C
+	help
+	  This is a driver for the DW9714P camera lens voice coil actuator.
+	  DW9714P uses a register-addressed interface in advanced mode and is
+	  distinct from the legacy DW9714 command-word interface.
+
 config VIDEO_DW9719
 	tristate "DW9719 lens voice coil support"
 	select V4L2_CCI_I2C
