@@ -3,6 +3,7 @@
  * Copyright (c) 2024 Otto Pflüger
  */
 
+#include <linux/delay.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of_reserved_mem.h>
@@ -16,6 +17,9 @@
 struct sprd_pmsys_info {
 	u32 corereset_reg;
 	u32 corereset_mask;
+	u32 sysreset_mask;
+	u32 sleep_reg;
+	u32 force_deepsleep_mask;
 };
 
 struct sprd_pmsys {
@@ -23,6 +27,7 @@ struct sprd_pmsys {
 	struct sprd_sipc_subdev sipc;
 	struct reset_control *reset;
 	struct regmap *aon_apb_regs;
+	struct regmap *pmu_apb_regs;
 	const struct sprd_pmsys_info *info;
 	phys_addr_t mem_base;
 	size_t mem_size;
@@ -72,30 +77,78 @@ out_unmap:
 static int sprd_pmsys_start(struct rproc *rproc)
 {
 	struct sprd_pmsys *p = rproc->priv;
+	unsigned int val = 0;
 	int ret;
+
+	if (p->info->sysreset_mask) {
+		ret = regmap_set_bits(p->aon_apb_regs, p->info->corereset_reg,
+				      p->info->corereset_mask);
+		if (ret)
+			return ret;
+
+		msleep(50);
+	}
 
 	ret = reset_control_deassert(p->reset);
 	if (ret < 0)
-		return ret;
+		goto assert_core_reset;
 
-	/* start processor */
-	regmap_clear_bits(p->aon_apb_regs, p->info->corereset_reg,
-			  p->info->corereset_mask);
+	if (p->info->force_deepsleep_mask) {
+		ret = regmap_clear_bits(p->pmu_apb_regs, p->info->sleep_reg,
+					p->info->force_deepsleep_mask);
+		if (ret)
+			goto assert_core_reset;
+	}
+
+	if (p->info->sysreset_mask) {
+		ret = regmap_clear_bits(p->aon_apb_regs,
+					p->info->corereset_reg,
+					p->info->sysreset_mask);
+		if (ret)
+			goto assert_core_reset;
+
+		msleep(50);
+	}
+
+	ret = regmap_clear_bits(p->aon_apb_regs, p->info->corereset_reg,
+				p->info->corereset_mask);
+	if (ret)
+		goto assert_core_reset;
+
+	if (!p->info->sysreset_mask)
+		return 0;
+
+	ret = regmap_read_poll_timeout(p->aon_apb_regs,
+				       p->info->corereset_reg, val,
+				       !(val & p->info->corereset_mask),
+				       1000, 50000);
+	if (ret) {
+		dev_err(p->dev,
+			"CM4 core reset did not clear (reg 0x%x = 0x%x): %d\n",
+			p->info->corereset_reg, val, ret);
+		goto assert_core_reset;
+	}
 
 	return 0;
+
+assert_core_reset:
+	regmap_set_bits(p->aon_apb_regs, p->info->corereset_reg,
+			p->info->corereset_mask);
+	reset_control_assert(p->reset);
+
+	return ret;
 }
 
 static int sprd_pmsys_stop(struct rproc *rproc)
 {
 	struct sprd_pmsys *p = rproc->priv;
+	int ret, reset_ret;
 
-	/* stop processor */
-	regmap_set_bits(p->aon_apb_regs, p->info->corereset_reg,
-			p->info->corereset_mask);
+	ret = regmap_set_bits(p->aon_apb_regs, p->info->corereset_reg,
+			      p->info->corereset_mask);
+	reset_ret = reset_control_assert(p->reset);
 
-	reset_control_assert(p->reset);
-
-	return 0;
+	return ret ?: reset_ret;
 }
 
 static const struct rproc_ops sprd_pmsys_ops = {
@@ -183,6 +236,15 @@ static int sprd_pmsys_probe(struct platform_device *pdev)
 		return PTR_ERR(p->aon_apb_regs);
 	}
 
+	if (p->info->force_deepsleep_mask) {
+		p->pmu_apb_regs = syscon_regmap_lookup_by_phandle(dev->of_node,
+								  "sprd,syscon-pmu-apb");
+		if (IS_ERR(p->pmu_apb_regs)) {
+			dev_err(p->dev, "failed to get pmu-apb syscon handle\n");
+			return PTR_ERR(p->pmu_apb_regs);
+		}
+	}
+
 	p->reset = devm_reset_control_get_optional(dev, NULL);
 	if (IS_ERR(p->reset))
 		return dev_err_probe(dev, PTR_ERR(p->reset),
@@ -208,7 +270,16 @@ static const struct sprd_pmsys_info ums9230_pmsys_info = {
 	.corereset_mask = BIT(0),
 };
 
+static const struct sprd_pmsys_info ums512_pmsys_info = {
+	.corereset_reg = 0x008c,
+	.corereset_mask = BIT(0),
+	.sysreset_mask = BIT(4),
+	.sleep_reg = 0x00cc,
+	.force_deepsleep_mask = BIT(20),
+};
+
 static const struct of_device_id sprd_pmsys_of_match[] = {
+	{ .compatible = "sprd,ums512-pmsys", .data = &ums512_pmsys_info },
 	{ .compatible = "sprd,ums9230-pmsys", .data = &ums9230_pmsys_info },
 	{ }
 };
