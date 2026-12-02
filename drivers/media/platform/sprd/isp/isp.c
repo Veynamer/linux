@@ -274,6 +274,48 @@ static void sprd_isp_ctx_unregister(struct sprd_isp *isp, int ctx_id)
 	media_entity_cleanup(&ctx->sd.entity);
 }
 
+static int sprd_isp_clks_enable(struct sprd_isp *isp)
+{
+	struct clk *clks[] = {
+		isp->ahb_clk,
+		isp->axi_clk,
+		isp->clk,
+		isp->isp_clk,
+	};
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(clks); i++) {
+		if (!clks[i])
+			continue;
+
+		ret = clk_prepare_enable(clks[i]);
+		if (ret)
+			goto err_disable_clks;
+	}
+
+	return 0;
+
+err_disable_clks:
+	while (--i >= 0) {
+		if (clks[i])
+			clk_disable_unprepare(clks[i]);
+	}
+
+	return ret;
+}
+
+static void sprd_isp_clks_disable(struct sprd_isp *isp)
+{
+	if (isp->isp_clk)
+		clk_disable_unprepare(isp->isp_clk);
+	if (isp->clk)
+		clk_disable_unprepare(isp->clk);
+	if (isp->axi_clk)
+		clk_disable_unprepare(isp->axi_clk);
+	if (isp->ahb_clk)
+		clk_disable_unprepare(isp->ahb_clk);
+}
+
 static int sprd_isp_probe(struct platform_device *pdev)
 {
 	struct sprd_isp *isp;
@@ -314,14 +356,35 @@ static int sprd_isp_probe(struct platform_device *pdev)
 		}
 	}
 
-	isp->clk = devm_clk_get(&pdev->dev, NULL);
+	isp->clk = devm_clk_get_optional(&pdev->dev, "core");
 	if (IS_ERR(isp->clk))
 		return dev_err_probe(&pdev->dev, PTR_ERR(isp->clk),
-				     "failed to get clock");
+				     "failed to get core clock");
 
-	ret = clk_prepare_enable(isp->clk);
+	if (!isp->clk)
+		isp->clk = devm_clk_get(&pdev->dev, NULL);
+	if (IS_ERR(isp->clk))
+		return dev_err_probe(&pdev->dev, PTR_ERR(isp->clk),
+				     "failed to get default clock");
+
+	isp->ahb_clk = devm_clk_get_optional(&pdev->dev, "ahb");
+	if (IS_ERR(isp->ahb_clk))
+		return dev_err_probe(&pdev->dev, PTR_ERR(isp->ahb_clk),
+				     "failed to get AHB clock");
+
+	isp->axi_clk = devm_clk_get_optional(&pdev->dev, "axi");
+	if (IS_ERR(isp->axi_clk))
+		return dev_err_probe(&pdev->dev, PTR_ERR(isp->axi_clk),
+				     "failed to get AXI clock");
+
+	isp->isp_clk = devm_clk_get_optional(&pdev->dev, "isp");
+	if (IS_ERR(isp->isp_clk))
+		return dev_err_probe(&pdev->dev, PTR_ERR(isp->isp_clk),
+				     "failed to get ISP clock");
+
+	ret = sprd_isp_clks_enable(isp);
 	if (ret) {
-		dev_err(&pdev->dev, "failed to enable clock\n");
+		dev_err(&pdev->dev, "failed to enable clocks\n");
 		return ret;
 	}
 
@@ -382,7 +445,7 @@ err_unregister_contexts:
 err_cleanup_mdev:
 	media_device_cleanup(&isp->mdev);
 err_disable_clk:
-	clk_disable_unprepare(isp->clk);
+	sprd_isp_clks_disable(isp);
 	return ret;
 }
 
@@ -404,7 +467,7 @@ static int sprd_isp_runtime_suspend(struct device *dev)
 {
 	struct sprd_isp *isp = dev_get_drvdata(dev);
 
-	clk_disable_unprepare(isp->clk);
+	sprd_isp_clks_disable(isp);
 
 	return 0;
 }
@@ -414,9 +477,9 @@ static int sprd_isp_runtime_resume(struct device *dev)
 	struct sprd_isp *isp = dev_get_drvdata(dev);
 	int ret;
 
-	ret = clk_prepare_enable(isp->clk);
+	ret = sprd_isp_clks_enable(isp);
 	if (ret) {
-		dev_err(dev, "failed to enable clock\n");
+		dev_err(dev, "failed to enable clocks\n");
 		return ret;
 	}
 
@@ -432,6 +495,8 @@ static const struct dev_pm_ops sprd_isp_pm_ops = {
 
 static const struct of_device_id sprd_isp_of_match[] = {
 	{ .compatible = "sprd,ums9230-isp", .data = &ums9230_isp_hw },
+	/* UMS512 SharkL5Pro uses the same ISP R6P11 register layout. */
+	{ .compatible = "sprd,ums512-isp", .data = &ums9230_isp_hw },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, sprd_isp_of_match);

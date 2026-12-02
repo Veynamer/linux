@@ -94,6 +94,9 @@ struct sprd_isp {
 	struct reset_control *reset;
 	struct reset_control *ahb_reset;
 	struct clk *clk;
+	struct clk *ahb_clk;
+	struct clk *axi_clk;
+	struct clk *isp_clk;
 	int irq[SPRD_ISP_NUM_IRQS];
 	void __iomem *base;
 
